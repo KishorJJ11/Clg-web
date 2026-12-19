@@ -1,47 +1,87 @@
-import { useState, useEffect } from "react";
-import { api } from "../../hooks/useAuth";
+import { useState, useEffect, useCallback } from "react";
+import { api, getApiError } from "../../hooks/useAuth";
+import { DEPARTMENTS, YEARS, SECTIONS } from "../../constants";
 
-const DEPTS = ["", "CSE", "ECE", "Mechanical", "Civil", "IT", "EEE", "AIDS"];
-const YEARS = ["", "1st Year", "2nd Year", "3rd Year", "4th Year"];
-const SECTIONS = ["", "A", "B", "C", "D"];
+const DEPT_OPTIONS = ["", ...DEPARTMENTS.filter((d) => d !== "Other")];
+const YEAR_OPTIONS = ["", ...YEARS];
+const SECTION_OPTIONS = ["", ...SECTIONS];
 
 export default function AttendanceReports() {
   const [records, setRecords] = useState([]);
-  const [loading, setLoading] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [exporting, setExporting] = useState(false);
+  const [error, setError] = useState("");
   const [filters, setFilters] = useState({ department: "", year: "", section: "", date: "" });
 
-  const load = () => {
+  const load = useCallback(async () => {
     setLoading(true);
-    const params = {};
-    if (filters.department && filters.department !== "All") params.department = filters.department;
-    if (filters.year && filters.year !== "All") params.year = filters.year;
-    if (filters.section) params.section = filters.section;
-    if (filters.date) params.date = filters.date;
-    api.get("/attendance", { params }).then((r) => setRecords(r.data)).finally(() => setLoading(false));
+    setError("");
+    try {
+      const params = {};
+      if (filters.department) params.department = filters.department;
+      if (filters.year) params.year = filters.year;
+      if (filters.section) params.section = filters.section;
+      if (filters.date) params.date = filters.date;
+      const res = await api.get("/attendance", { params });
+      setRecords(res.data);
+    } catch (err) {
+      setError(getApiError(err, "Failed to load attendance records."));
+    } finally {
+      setLoading(false);
+    }
+  }, [filters]);
+
+  useEffect(() => {
+    load();
+  }, [load]);
+
+  const handleExport = async () => {
+    setExporting(true);
+    setError("");
+    try {
+      const params = {};
+      if (filters.department) params.department = filters.department;
+      if (filters.year) params.year = filters.year;
+      if (filters.section) params.section = filters.section;
+      if (filters.date) params.date = filters.date;
+
+      const res = await api.get("/attendance/export", { params, responseType: "blob" });
+      const url = window.URL.createObjectURL(new Blob([res.data], { type: "text/csv;charset=utf-8;" }));
+      const link = document.createElement("a");
+      link.href = url;
+      link.setAttribute("download", `attendance_export_${filters.date || "all"}.csv`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(url);
+    } catch (err) {
+      setError(getApiError(err, "Failed to export attendance CSV."));
+    } finally {
+      setExporting(false);
+    }
   };
 
-  useEffect(() => { load(); }, []);
-
-  const handleExport = () => {
-    const params = new URLSearchParams();
-    if (filters.department && filters.department !== "All") params.set("department", filters.department);
-    if (filters.year && filters.year !== "All") params.set("year", filters.year);
-    if (filters.section) params.set("section", filters.section);
-    window.open(`/api/attendance/export?${params}`, "_blank");
-  };
+  const presentCount = records.filter((r) => r.status === "present").length;
+  const absentCount = records.length - presentCount;
 
   return (
     <>
       <div className="page-header">
         <h1>Attendance Reports</h1>
-        <p>View and export attendance data</p>
+        <p>Filter, review, and export attendance records from MongoDB</p>
       </div>
       <div className="page-body">
+        {error && <div className="error-msg">{error}</div>}
+
         <div style={{ marginBottom: 24 }}>
           <div className="filter-group-label">Filter by Department</div>
           <div className="pill-filters">
-            {DEPTS.map((d) => (
-              <button key={d || "All"} className={`pill-filter ${filters.department === d ? "active" : ""}`} onClick={() => setFilters({ ...filters, department: d })}>
+            {DEPT_OPTIONS.map((d) => (
+              <button
+                key={d || "All"}
+                className={`pill-filter ${filters.department === d ? "active" : ""}`}
+                onClick={() => setFilters((prev) => ({ ...prev, department: d }))}
+              >
                 {d || "All Departments"}
               </button>
             ))}
@@ -49,24 +89,54 @@ export default function AttendanceReports() {
 
           <div className="filter-group-label" style={{ marginTop: 12 }}>Filter by Year</div>
           <div className="pill-filters">
-            {YEARS.map((y) => (
-              <button key={y || "All"} className={`pill-filter ${filters.year === y ? "active" : ""}`} onClick={() => setFilters({ ...filters, year: y })}>
+            {YEAR_OPTIONS.map((y) => (
+              <button
+                key={y || "All"}
+                className={`pill-filter ${filters.year === y ? "active" : ""}`}
+                onClick={() => setFilters((prev) => ({ ...prev, year: y }))}
+              >
                 {y || "All Years"}
               </button>
             ))}
           </div>
 
           <div className="filters-row" style={{ marginTop: 16 }}>
-            <input type="date" className="filter-select" value={filters.date} onChange={(e) => setFilters({ ...filters, date: e.target.value })} style={{ flex: 1, minWidth: 200 }} />
-            <select className="filter-select" value={filters.section} onChange={(e) => setFilters({ ...filters, section: e.target.value })}>
-              {SECTIONS.map((s) => <option key={s} value={s}>{s || "All Sections"}</option>)}
+            <input
+              type="date"
+              className="filter-select"
+              value={filters.date}
+              onChange={(e) => setFilters((prev) => ({ ...prev, date: e.target.value }))}
+              style={{ flex: 1, minWidth: 180 }}
+            />
+            <select
+              className="filter-select"
+              value={filters.section}
+              onChange={(e) => setFilters((prev) => ({ ...prev, section: e.target.value }))}
+            >
+              {SECTION_OPTIONS.map((s) => (
+                <option key={s || "All"} value={s}>{s ? `Section ${s}` : "All Sections"}</option>
+              ))}
             </select>
-            <button className="btn btn-primary" onClick={load}>Filter Results</button>
-            <button className="btn btn-success" onClick={handleExport}>⬇ Export CSV</button>
+            <button
+              className="btn btn-secondary"
+              onClick={() => setFilters({ department: "", year: "", section: "", date: "" })}
+            >
+              Reset Filters
+            </button>
+            <button className="btn btn-success" onClick={handleExport} disabled={exporting || records.length === 0}>
+              {exporting ? "Exporting..." : "Export CSV"}
+            </button>
           </div>
         </div>
+
         <div className="card">
-          {loading ? <div className="loading">Loading...</div> : (
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12, fontSize: 13, color: "var(--text-secondary)" }}>
+            <span>Showing <strong>{records.length}</strong> record(s)</span>
+            <span>Present: <strong style={{ color: "#16a34a" }}>{presentCount}</strong> &nbsp;|&nbsp; Absent: <strong style={{ color: "#dc2626" }}>{absentCount}</strong></span>
+          </div>
+          {loading ? (
+            <div className="loading">Loading attendance records...</div>
+          ) : (
             <div className="table-wrapper">
               <table>
                 <thead>

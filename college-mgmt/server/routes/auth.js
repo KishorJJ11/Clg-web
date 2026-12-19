@@ -1,45 +1,88 @@
 const express = require("express");
-const { pool } = require("../db");
+const bcrypt = require("bcryptjs");
+const User = require("../models/User");
+const { ROLES } = require("../config/constants");
+const { asyncHandler, AppError } = require("../middleware/errorHandler");
 
 const router = express.Router();
 
-router.post("/login", async (req, res) => {
-  const { username, password, role } = req.body;
-  if (!username || !password || !role)
-    return res.status(400).json({ error: "Missing credentials" });
+router.post(
+  "/login",
+  asyncHandler(async (req, res) => {
+    const username = typeof req.body.username === "string" ? req.body.username.trim() : "";
+    const password = typeof req.body.password === "string" ? req.body.password : "";
+    const role = typeof req.body.role === "string" ? req.body.role.trim().toLowerCase() : "";
 
-  const result = await pool.query(
-    "SELECT * FROM users WHERE username = $1",
-    [username]
-  );
-  const user = result.rows[0];
+    if (!username || !password || !role) {
+      throw new AppError("Username, password, and role are required", 400);
+    }
 
-  if (!user || user.password !== password || user.role !== role)
-    return res.status(401).json({ error: "Invalid credentials" });
+    if (!ROLES.includes(role)) {
+      throw new AppError("Invalid role selected", 400);
+    }
 
-  req.session.userId = user.id;
-  req.session.role = user.role;
-  req.session.name = user.name;
+    const queryUsername = role === "student" ? username.toUpperCase() : username;
+    const user = await User.findOne({ username: queryUsername, role }).select("+passwordHash");
 
-  res.json({
-    success: true,
-    user: { id: user.id, username: user.username, role: user.role, name: user.name, regNo: user.reg_no || null },
+    if (!user) {
+      throw new AppError("Invalid username, password, or role", 401);
+    }
+
+    const isMatch = await bcrypt.compare(password, user.passwordHash);
+    if (!isMatch) {
+      throw new AppError("Invalid username, password, or role", 401);
+    }
+
+    req.session.userId = user._id.toString();
+    req.session.role = user.role;
+    req.session.name = user.name;
+    req.session.regNo = user.regNo || null;
+
+    res.json({
+      success: true,
+      user: {
+        id: user._id.toString(),
+        username: user.username,
+        role: user.role,
+        name: user.name,
+        regNo: user.regNo || null,
+      },
+    });
+  })
+);
+
+router.post("/logout", (req, res, next) => {
+  if (!req.session) {
+    return res.json({ message: "Logged out" });
+  }
+  req.session.destroy((err) => {
+    if (err) return next(err);
+    res.clearCookie("connect.sid");
+    res.json({ message: "Logged out successfully" });
   });
 });
 
-router.post("/logout", (req, res) => {
-  req.session.destroy(() => res.json({ message: "Logged out" }));
-});
+router.get(
+  "/me",
+  asyncHandler(async (req, res) => {
+    if (!req.session || !req.session.userId) {
+      throw new AppError("Not authenticated", 401);
+    }
 
-router.get("/me", async (req, res) => {
-  if (!req.session.userId)
-    return res.status(401).json({ error: "Not authenticated" });
+    const user = await User.findById(req.session.userId);
+    if (!user) {
+      req.session.destroy(() => {});
+      throw new AppError("Session expired. Please log in again.", 401);
+    }
 
-  const result = await pool.query("SELECT * FROM users WHERE id = $1", [req.session.userId]);
-  const user = result.rows[0];
-  if (!user) return res.status(401).json({ error: "Session expired" });
-
-  res.json({ id: user.id, username: user.username, role: user.role, name: user.name, regNo: user.reg_no || null });
-});
+    res.json({
+      id: user._id.toString(),
+      username: user.username,
+      role: user.role,
+      name: user.name,
+      regNo: user.regNo || null,
+    });
+  })
+);
 
 module.exports = router;

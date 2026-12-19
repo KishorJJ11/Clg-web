@@ -1,6 +1,9 @@
 node_modules/
 dist/
 .env
+.env.local
 .vercel
 build/
 .DS_Store
+*.log
+mongodb-data/

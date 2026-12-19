@@ -1,9 +1,8 @@
 import { useState, useEffect } from "react";
 import clgpic from "../assets/clgpic.avif";
 import { useNavigate } from "react-router-dom";
-import { useAuth } from "../hooks/useAuth";
+import { useAuth, getApiError } from "../hooks/useAuth";
 
-// SVG Icons
 const GraduationCapIcon = () => (
   <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
     <path d="M22 10v6M2 10l10-5 10 5-10 5z"/>
@@ -52,10 +51,17 @@ const ROLES = [
   { id: "student",  label: "Student",  Icon: UsersIcon },
 ];
 
+const ROLE_HOME = {
+  admin: "/admin",
+  teacher: "/teacher/attendance",
+  security: "/security/gate",
+  student: "/student/profile",
+};
+
 const FEATURES = [
-  { Icon: ChartIcon,      label: "Real-time Attendance Dashboard" },
-  { Icon: UsersIcon,      label: "Multi-role Academic Access" },
-  { Icon: LockIcon,       label: "Secure Gate & Entry Tracking" },
+  { Icon: ChartIcon, label: "Real-time Attendance Dashboard" },
+  { Icon: UsersIcon, label: "Multi-role Academic Access" },
+  { Icon: LockIcon,  label: "Secure Gate & Entry Tracking" },
 ];
 
 const EyeIcon = ({ open }) => open ? (
@@ -77,7 +83,7 @@ const LogoBrief = () => (
 );
 
 export default function Login() {
-  const { login, logout } = useAuth();
+  const { user, login } = useAuth();
   const navigate = useNavigate();
   const [role, setRole] = useState("admin");
   const [username, setUsername] = useState("");
@@ -86,33 +92,35 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const [showPass, setShowPass] = useState(false);
 
-  // Clear any existing session when visiting login page
   useEffect(() => {
-    logout().catch(() => {});
-  }, []);
+    if (user && ROLE_HOME[user.role]) {
+      navigate(ROLE_HOME[user.role], { replace: true });
+    }
+  }, [user, navigate]);
 
   const handleSubmit = async (e) => {
     e.preventDefault();
     setError("");
+    if (!username.trim() || !password) {
+      setError("Please enter both username and password.");
+      return;
+    }
+
     setLoading(true);
     try {
-      const user = await login(username, password, role);
-      if (user.role === "admin")         navigate("/admin");
-      else if (user.role === "teacher")  navigate("/teacher/attendance");
-      else if (user.role === "security") navigate("/security/gate");
-      else if (user.role === "student")  navigate("/student/profile");
-    } catch {
-      setError("Invalid credentials. Please check your username, password & role.");
+      const loggedIn = await login(username.trim(), password, role);
+      navigate(ROLE_HOME[loggedIn.role] || "/", { replace: true });
+    } catch (err) {
+      setError(getApiError(err, "Invalid credentials. Please check your username, password & role."));
     } finally {
       setLoading(false);
     }
   };
 
-  const currentRole = ROLES.find(r => r.id === role);
+  const currentRole = ROLES.find((r) => r.id === role);
 
   return (
     <div className="login-page">
-      {/* Left Panel */}
       <div
         className="login-left"
         style={{
@@ -122,12 +130,14 @@ export default function Login() {
           backgroundRepeat: "no-repeat",
         }}
       >
-        {/* Dark overlay */}
-        <div style={{
-          position: "absolute", inset: 0,
-          background: "linear-gradient(160deg, rgba(17,17,17,0.82) 40%, rgba(224,123,84,0.55) 100%)",
-          zIndex: 0,
-        }} />
+        <div
+          style={{
+            position: "absolute",
+            inset: 0,
+            background: "linear-gradient(160deg, rgba(17,17,17,0.82) 40%, rgba(224,123,84,0.55) 100%)",
+            zIndex: 0,
+          }}
+        />
         <div className="login-left-brand" style={{ position: "relative", zIndex: 1 }}>
           <div className="brand-logo"><LogoBrief /></div>
           <span>JCE Portal</span>
@@ -136,30 +146,25 @@ export default function Login() {
         <div className="login-tagline" style={{ position: "relative", zIndex: 1 }}>
           <h1>Smart <span>JCE</span><br />College<br />Management</h1>
           <p>
-            A unified digital platform for attendance tracking, student discipline,
-            gate security, and academic analytics — all in one place.
+            A unified MERN platform for attendance tracking, student discipline,
+            gate security, and academic analytics — backed by MongoDB.
           </p>
         </div>
 
         <div className="login-features" style={{ position: "relative", zIndex: 1 }}>
           {FEATURES.map(({ Icon, label }, i) => (
             <div className="login-feature" key={i}>
-              <div className="feat-icon">
-                <Icon />
-              </div>
+              <div className="feat-icon"><Icon /></div>
               <span>{label}</span>
             </div>
           ))}
         </div>
       </div>
 
-      {/* Right Panel */}
       <div className="login-right">
         <div className="login-card">
           <div className="login-card-header">
-            <div className="header-logo">
-              <LogoBrief />
-            </div>
+            <div className="header-logo"><LogoBrief /></div>
             <h2>Welcome Back</h2>
             <p>Select your role and sign in to continue</p>
           </div>
@@ -169,7 +174,10 @@ export default function Login() {
               <button
                 key={id}
                 className={`role-btn ${role === id ? "selected" : ""}`}
-                onClick={() => setRole(id)}
+                onClick={() => {
+                  setRole(id);
+                  setError("");
+                }}
                 type="button"
               >
                 <Icon />
@@ -190,8 +198,9 @@ export default function Login() {
               <input
                 className="form-input"
                 value={username}
-                onChange={(e) => setUsername(e.target.value)}
+                onChange={(e) => setUsername(role === "student" ? e.target.value.toUpperCase() : e.target.value)}
                 placeholder={role === "student" ? "e.g. 21CS001" : `e.g. ${role}`}
+                autoComplete="username"
                 required
                 autoFocus
               />
@@ -205,16 +214,24 @@ export default function Login() {
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Enter your password"
+                autoComplete="current-password"
                 required
                 style={{ paddingRight: 44 }}
               />
               <button
                 type="button"
+                aria-label={showPass ? "Hide password" : "Show password"}
                 onClick={() => setShowPass(!showPass)}
                 style={{
-                  position: "absolute", right: 12, top: 34,
-                  background: "none", border: "none", cursor: "pointer",
-                  color: "#999", display: "flex", alignItems: "center",
+                  position: "absolute",
+                  right: 12,
+                  top: 34,
+                  background: "none",
+                  border: "none",
+                  cursor: "pointer",
+                  color: "#999",
+                  display: "flex",
+                  alignItems: "center",
                 }}
               >
                 <EyeIcon open={showPass} />
@@ -222,7 +239,7 @@ export default function Login() {
             </div>
 
             <button className="login-submit-btn" type="submit" disabled={loading}>
-              {loading ? "Signing in…" : `Sign in as ${currentRole?.label}`}
+              {loading ? "Signing in..." : `Sign in as ${currentRole?.label}`}
             </button>
           </form>
 

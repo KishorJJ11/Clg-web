@@ -1,54 +1,93 @@
 const express = require("express");
-const { pool } = require("../db");
+const Student = require("../models/Student");
+const DisciplineFlag = require("../models/DisciplineFlag");
+const { requireRole } = require("../middleware/auth");
+const { asyncHandler, AppError } = require("../middleware/errorHandler");
+const {
+  validateDisciplinePayload,
+  isValidDateString,
+  normalizeRegNo,
+} = require("../middleware/validate");
 
 const router = express.Router();
 
-router.get("/count", async (req, res) => {
-  const { date } = req.query;
-  const result = await pool.query("SELECT * FROM discipline");
-  let flags = result.rows;
-  if (date) flags = flags.filter((f) => new Date(f.timestamp).toISOString().split("T")[0] === date);
-  res.json({ count: flags.length });
-});
-
-router.get("/", async (req, res) => {
-  const { regNo, date, reportedBy } = req.query;
-  let query = "SELECT d.*, s.name as student_name FROM discipline d LEFT JOIN students s ON d.reg_no=s.reg_no WHERE 1=1";
-  const params = [];
-  if (regNo) { params.push(regNo); query += ` AND d.reg_no=$${params.length}`; }
-  if (reportedBy) { params.push(reportedBy); query += ` AND d.reported_by=$${params.length}`; }
-  query += " ORDER BY d.timestamp DESC";
-
-  const result = await pool.query(query, params);
-  let rows = result.rows;
-  if (date) rows = rows.filter((r) => new Date(r.timestamp).toISOString().split("T")[0] === date);
-  res.json(rows.map((r) => ({ id: r.id, regNo: r.reg_no, studentName: r.student_name, violationType: r.violation_type, reportedBy: r.reported_by, reportedByRole: r.reported_by_role, notes: r.notes, timestamp: r.timestamp })));
-});
-
-router.post("/", async (req, res) => {
-  const { regNo, violationType, notes } = req.body;
-  if (!regNo || !violationType) return res.status(400).json({ error: "Missing required fields" });
-
-  const stuResult = await pool.query("SELECT * FROM students WHERE reg_no=$1", [regNo]);
-  if (!stuResult.rows.length) return res.status(404).json({ error: "Student not found" });
-
-  let reporterName = req.session.name || "Unknown";
-  let reporterRole = req.session.role || "teacher";
-
-  if (req.session.userId) {
-    const userResult = await pool.query("SELECT * FROM users WHERE id=$1", [req.session.userId]);
-    if (userResult.rows.length) {
-      reporterName = userResult.rows[0].name;
-      reporterRole = userResult.rows[0].role;
+router.get(
+  "/count",
+  requireRole("admin", "teacher", "security"),
+  asyncHandler(async (req, res) => {
+    const { date } = req.query;
+    const filter = {};
+    if (date) {
+      if (!isValidDateString(date)) throw new AppError("Invalid date format", 400);
+      filter.date = date;
     }
-  }
+    const count = await DisciplineFlag.countDocuments(filter);
+    res.json({ count });
+  })
+);
 
-  const result = await pool.query(
-    "INSERT INTO discipline (reg_no, violation_type, reported_by, reported_by_role, notes) VALUES ($1,$2,$3,$4,$5) RETURNING *",
-    [regNo, violationType, reporterName, reporterRole, notes || null]
-  );
-  const flag = result.rows[0];
-  res.status(201).json({ id: flag.id, regNo: flag.reg_no, studentName: stuResult.rows[0].name, violationType: flag.violation_type, reportedBy: flag.reported_by, reportedByRole: flag.reported_by_role, notes: flag.notes, timestamp: flag.timestamp });
-});
+router.get(
+  "/",
+  requireRole("admin", "teacher", "security"),
+  asyncHandler(async (req, res) => {
+    const { regNo, date, reportedBy, category, limit } = req.query;
+    const filter = {};
+    if (regNo) filter.regNo = normalizeRegNo(regNo);
+    if (reportedBy) filter.reportedBy = reportedBy;
+    if (category && ["discipline", "gate"].includes(category)) filter.category = category;
+    if (date) {
+      if (!isValidDateString(date)) throw new AppError("Invalid date format", 400);
+      filter.date = date;
+    }
+
+    const maxLimit = Math.min(Math.max(parseInt(limit, 10) || 200, 1), 1000);
+    const flags = await DisciplineFlag.find(filter)
+      .populate("student", "name department year section")
+      .sort({ createdAt: -1 })
+      .limit(maxLimit);
+
+    res.json(
+      flags.map((f) => ({
+        ...f.toJSON(),
+        studentName: f.student?.name || "Unknown",
+        department: f.student?.department || null,
+      }))
+    );
+  })
+);
+
+router.post(
+  "/",
+  requireRole("admin", "teacher", "security"),
+  asyncHandler(async (req, res) => {
+    const { errors, data } = validateDisciplinePayload(req.body);
+    if (errors.length > 0) {
+      throw new AppError(errors.join(". "), 400);
+    }
+
+    const student = await Student.findOne({ regNo: data.regNo });
+    if (!student) {
+      throw new AppError("Student not found", 404);
+    }
+
+    const today = new Date().toISOString().split("T")[0];
+    const flag = await DisciplineFlag.create({
+      student: student._id,
+      regNo: student.regNo,
+      violationType: data.violationType,
+      category: req.session.role === "security" ? "gate" : data.category,
+      reportedBy: req.session.name || "Staff",
+      reportedByRole: req.session.role,
+      reportedById: req.session.userId || null,
+      notes: data.notes,
+      date: today,
+    });
+
+    res.status(201).json({
+      ...flag.toJSON(),
+      studentName: student.name,
+    });
+  })
+);
 
 module.exports = router;

@@ -1,43 +1,42 @@
-const express = require("express");
-const cors = require("cors");
-const session = require("express-session");
-const { initDB } = require("./db");
+require("dotenv").config();
+const { connectDB, disconnectDB } = require("./config/db");
+const { seedDatabase } = require("./seed");
+const { createApp } = require("./app");
 
-const authRouter = require("./routes/auth");
-const studentsRouter = require("./routes/students");
-const attendanceRouter = require("./routes/attendance");
-const disciplineRouter = require("./routes/discipline");
-const dashboardRouter = require("./routes/dashboard");
-const analyticsRouter = require("./routes/analytics");
+const PORT = parseInt(process.env.PORT, 10) || 5000;
+const AUTO_SEED = process.env.AUTO_SEED !== "false";
 
-const app = express();
-const PORT = process.env.PORT || 5000;
+async function start() {
+  await connectDB();
 
-app.use(cors({ origin: "http://localhost:5173", credentials: true }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+  if (AUTO_SEED) {
+    const seedResult = await seedDatabase({ onlyIfEmpty: true });
+    if (seedResult.seeded) {
+      console.log("Initial seed completed:", seedResult);
+    } else {
+      console.log(seedResult.message);
+    }
+  }
 
-app.use(
-  session({
-    secret: process.env.SESSION_SECRET || "college-mgmt-secret",
-    resave: false,
-    saveUninitialized: false,
-    cookie: { secure: false, maxAge: 24 * 60 * 60 * 1000 },
-  })
-);
-
-app.use("/api/auth", authRouter);
-app.use("/api/students", studentsRouter);
-app.use("/api/attendance", attendanceRouter);
-app.use("/api/discipline", disciplineRouter);
-app.use("/api/dashboard", dashboardRouter);
-app.use("/api/analytics", analyticsRouter);
-
-initDB()
-  .then(() => {
-    app.listen(PORT, () => console.log(`Server running on http://localhost:${PORT}`));
-  })
-  .catch((err) => {
-    console.error("Failed to init DB:", err);
-    process.exit(1);
+  const app = createApp();
+  const server = app.listen(PORT, () => {
+    console.log(`Server running on http://localhost:${PORT}`);
   });
+
+  const shutdown = async () => {
+    console.log("Shutting down gracefully...");
+    server.close(async () => {
+      await disconnectDB();
+      process.exit(0);
+    });
+  };
+
+  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", shutdown);
+}
+
+start().catch(async (err) => {
+  console.error("Failed to start server:", err);
+  await disconnectDB();
+  process.exit(1);
+});

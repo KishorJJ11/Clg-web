@@ -1,78 +1,179 @@
 const express = require("express");
-const { pool } = require("../db");
+const bcrypt = require("bcryptjs");
+const Student = require("../models/Student");
+const Attendance = require("../models/Attendance");
+const DisciplineFlag = require("../models/DisciplineFlag");
+const User = require("../models/User");
+const { requireAuth, requireRole } = require("../middleware/auth");
+const { asyncHandler, AppError } = require("../middleware/errorHandler");
+const {
+  validateStudentPayload,
+  normalizeRegNo,
+  escapeRegex,
+} = require("../middleware/validate");
 
 const router = express.Router();
 
-router.get("/", async (req, res) => {
-  const { department, year, section, search } = req.query;
-  let query = "SELECT * FROM students WHERE 1=1";
-  const params = [];
-  if (department) { params.push(department); query += ` AND department = $${params.length}`; }
-  if (year) { params.push(year); query += ` AND year = $${params.length}`; }
-  if (section) { params.push(section); query += ` AND section = $${params.length}`; }
-  if (search) { params.push(`%${search}%`); query += ` AND name ILIKE $${params.length}`; }
-  query += " ORDER BY name";
-  const result = await pool.query(query, params);
-  res.json(result.rows);
-});
+// List students with optional filters (admin, teacher, security)
+router.get(
+  "/",
+  requireRole("admin", "teacher", "security"),
+  asyncHandler(async (req, res) => {
+    const { department, year, section, search, limit } = req.query;
+    const filter = {};
 
-router.post("/", async (req, res) => {
-  const { regNo, name, department, year, section, email, phone } = req.body;
-  if (!regNo || !name || !department || !year || !section)
-    return res.status(400).json({ error: "Missing required fields" });
-  try {
-    const result = await pool.query(
-      "INSERT INTO students (reg_no, name, department, year, section, email, phone) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *",
-      [regNo, name, department, year, section, email || null, phone || null]
+    if (department && department !== "All") filter.department = department;
+    if (year && year !== "All") filter.year = year;
+    if (section && section !== "All") filter.section = section;
+    if (search && typeof search === "string" && search.trim()) {
+      const rx = new RegExp(escapeRegex(search.trim()), "i");
+      filter.$or = [{ name: rx }, { regNo: rx }];
+    }
+
+    const maxLimit = Math.min(Math.max(parseInt(limit, 10) || 1000, 1), 1000);
+    const students = await Student.find(filter).sort({ name: 1 }).limit(maxLimit);
+
+    res.json(students.map((s) => s.toJSON()));
+  })
+);
+
+// Create a new student (admin only)
+router.post(
+  "/",
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const { errors, data, login } = validateStudentPayload(req.body);
+    if (errors.length > 0) {
+      throw new AppError(errors.join(". "), 400);
+    }
+
+    const { createLogin, password: loginPassword } = login;
+
+    const existing = await Student.findOne({ regNo: data.regNo });
+    if (existing) {
+      throw new AppError(`Register number ${data.regNo} already exists`, 409);
+    }
+
+    const student = await Student.create(data);
+
+    if (createLogin) {
+      const passwordHash = await bcrypt.hash(loginPassword, 10);
+      await User.findOneAndUpdate(
+        { username: data.regNo },
+        {
+          username: data.regNo,
+          passwordHash,
+          role: "student",
+          name: data.name,
+          regNo: data.regNo,
+        },
+        { upsert: true, new: true }
+      );
+    }
+
+    res.status(201).json(student.toJSON());
+  })
+);
+
+// Get student profile with attendance & discipline history
+router.get(
+  "/:regNo",
+  requireAuth,
+  asyncHandler(async (req, res) => {
+    const regNo = normalizeRegNo(req.params.regNo);
+    if (!regNo) {
+      throw new AppError("Register number is required", 400);
+    }
+
+    // Students may only view their own profile
+    if (req.session.role === "student" && req.session.regNo !== regNo) {
+      throw new AppError("You can only view your own student profile", 403);
+    }
+
+    const student = await Student.findOne({ regNo });
+    if (!student) {
+      throw new AppError("Student not found", 404);
+    }
+
+    const [attendance, discipline] = await Promise.all([
+      Attendance.find({ regNo }).sort({ date: -1, createdAt: -1 }),
+      DisciplineFlag.find({ regNo }).sort({ createdAt: -1 }),
+    ]);
+
+    const presentCount = attendance.filter((r) => r.status === "present").length;
+    const attendancePercentage =
+      attendance.length > 0 ? Math.round((presentCount / attendance.length) * 1000) / 10 : 0;
+
+    const today = new Date().toISOString().split("T")[0];
+    const todayFlags = discipline.filter((f) => f.date === today);
+
+    const studentJson = student.toJSON();
+    const toFlag = (f) => ({
+      ...f.toJSON(),
+      studentName: studentJson.name,
+    });
+    const toAtt = (a) => ({
+      ...a.toJSON(),
+      studentName: studentJson.name,
+    });
+
+    res.json({
+      student: studentJson,
+      attendancePercentage,
+      attendanceRecords: attendance.map(toAtt),
+      disciplineFlags: discipline.map(toFlag),
+      todayFlags: todayFlags.map(toFlag),
+    });
+  })
+);
+
+// Update student details (admin only)
+router.put(
+  "/:regNo",
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const regNo = normalizeRegNo(req.params.regNo);
+    const { errors, data } = validateStudentPayload(req.body, { isUpdate: true });
+    if (errors.length > 0) {
+      throw new AppError(errors.join(". "), 400);
+    }
+
+    const updated = await Student.findOneAndUpdate(
+      { regNo },
+      { $set: data },
+      { new: true, runValidators: true }
     );
-    res.status(201).json(result.rows[0]);
-  } catch (e) {
-    if (e.code === "23505") return res.status(400).json({ error: "Register number already exists" });
-    res.status(500).json({ error: "Failed to create student" });
-  }
-});
+    if (!updated) {
+      throw new AppError("Student not found", 404);
+    }
 
-router.get("/:regNo", async (req, res) => {
-  const { regNo } = req.params;
-  const sResult = await pool.query("SELECT * FROM students WHERE reg_no = $1", [regNo]);
-  if (!sResult.rows.length) return res.status(404).json({ error: "Student not found" });
-  const student = sResult.rows[0];
+    // Keep linked student user account name in sync
+    await User.updateOne({ regNo, role: "student" }, { $set: { name: data.name } });
 
-  const attResult = await pool.query("SELECT * FROM attendance WHERE reg_no = $1 ORDER BY date DESC, timestamp DESC", [regNo]);
-  const discResult = await pool.query("SELECT * FROM discipline WHERE reg_no = $1 ORDER BY timestamp DESC", [regNo]);
+    res.json(updated.toJSON());
+  })
+);
 
-  const attendance = attResult.rows;
-  const discipline = discResult.rows;
+// Delete student and cascade related records (admin only)
+router.delete(
+  "/:regNo",
+  requireRole("admin"),
+  asyncHandler(async (req, res) => {
+    const regNo = normalizeRegNo(req.params.regNo);
+    const student = await Student.findOne({ regNo });
+    if (!student) {
+      throw new AppError("Student not found", 404);
+    }
 
-  const presentCount = attendance.filter((r) => r.status === "present").length;
-  const attendancePercentage = attendance.length > 0 ? Math.round((presentCount / attendance.length) * 1000) / 10 : 0;
+    await Promise.all([
+      Attendance.deleteMany({ regNo }),
+      DisciplineFlag.deleteMany({ regNo }),
+      User.deleteMany({ regNo, role: "student" }),
+      Student.deleteOne({ _id: student._id }),
+    ]);
 
-  const today = new Date().toISOString().split("T")[0];
-  const todayFlags = discipline.filter((f) => new Date(f.timestamp).toISOString().split("T")[0] === today);
-
-  const toFlag = (f) => ({ id: f.id, regNo: f.reg_no, studentName: student.name, violationType: f.violation_type, reportedBy: f.reported_by, reportedByRole: f.reported_by_role, notes: f.notes, timestamp: f.timestamp });
-  const toAtt = (a) => ({ id: a.id, regNo: a.reg_no, studentName: student.name, status: a.status, date: a.date, hour: a.hour, department: a.department, year: a.year, section: a.section, markedBy: a.marked_by, timestamp: a.timestamp });
-
-  res.json({ student: { regNo: student.reg_no, name: student.name, department: student.department, year: student.year, section: student.section, email: student.email, phone: student.phone }, attendancePercentage, attendanceRecords: attendance.map(toAtt), disciplineFlags: discipline.map(toFlag), todayFlags: todayFlags.map(toFlag) });
-});
-
-router.put("/:regNo", async (req, res) => {
-  const { regNo } = req.params;
-  const { name, department, year, section, email, phone } = req.body;
-  const result = await pool.query(
-    "UPDATE students SET name=$1, department=$2, year=$3, section=$4, email=$5, phone=$6 WHERE reg_no=$7 RETURNING *",
-    [name, department, year, section, email || null, phone || null, regNo]
-  );
-  if (!result.rows.length) return res.status(404).json({ error: "Student not found" });
-  res.json(result.rows[0]);
-});
-
-router.delete("/:regNo", async (req, res) => {
-  const { regNo } = req.params;
-  await pool.query("DELETE FROM attendance WHERE reg_no=$1", [regNo]);
-  await pool.query("DELETE FROM discipline WHERE reg_no=$1", [regNo]);
-  await pool.query("DELETE FROM students WHERE reg_no=$1", [regNo]);
-  res.json({ message: "Student deleted" });
-});
+    res.json({ message: `Student ${regNo} deleted successfully` });
+  })
+);
 
 module.exports = router;
